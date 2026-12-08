@@ -463,6 +463,26 @@ struct DelayedScheduler {
     wake: Condvar,
 }
 
+impl DelayedScheduler {
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut guard = lock(&self.heap);
+        let mut kept = BinaryHeap::with_capacity(guard.0.len());
+        let mut drained = Vec::new();
+        for Reverse(item) in guard.0.drain() {
+            if Arc::ptr_eq(&item.queue.accounting, accounting) {
+                drained.push(item.scheduled);
+            } else {
+                kept.push(Reverse(item));
+            }
+        }
+        guard.0 = kept;
+        if !drained.is_empty() {
+            self.wake.notify_one();
+        }
+        drained
+    }
+}
+
 static DELAYED: LazyLock<DelayedScheduler> = LazyLock::new(|| {
     let sched = DelayedScheduler {
         heap: Mutex::new((BinaryHeap::new(), 0)),
@@ -545,6 +565,11 @@ impl Queue {
         } else {
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
             let mut guard = lock(&DELAYED.heap);
+            if self.is_terminated() {
+                drop(guard);
+                scheduled.run(true);
+                return S_OK;
+            }
             let seq = guard.1;
             guard.1 = seq.wrapping_add(1);
             guard.0.push(Reverse(DelayedItem {
@@ -584,6 +609,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(DELAYED.drain_for(&self.accounting));
         pending
     }
 }
